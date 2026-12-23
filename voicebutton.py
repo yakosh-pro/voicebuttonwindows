@@ -1651,8 +1651,9 @@ def main():
             try:
                 import winsound
                 winsound.Beep(freq, int(dur * 1000))
-            except Exception:
-                pass
+                log.info(f"Beep {freq} Hz {dur:.2f} s via winsound (default output, no hands-free route)")
+            except Exception as e:
+                log.warning(f"Beep {freq} Hz failed: {e}")
 
         threading.Thread(target=_b, daemon=True).start()
 
@@ -1686,12 +1687,14 @@ def main():
             return
         keep_open["token"] += 1
         token = keep_open["token"]
+        log.info(f"keep_open: holding the mic for {KEEP_OPEN_S:.0f} s")
 
         def _worker():
             time.sleep(KEEP_OPEN_S)
             if token != keep_open["token"]:
                 return          # a new recording started meanwhile
             if not recording["active"]:
+                log.info("keep_open: timer elapsed — closing the mic")
                 close_stream()
 
         threading.Thread(target=_worker, daemon=True, name="vb-idle-close").start()
@@ -1711,6 +1714,7 @@ def main():
                     getattr(s, action)()
                 except Exception:
                     pass
+            log.info(f"Mic stream closed ({mic_state.get('name')})")
         _close_beep_out()
 
     def _refresh_audio_devices():
@@ -1733,6 +1737,17 @@ def main():
         except Exception as e:
             log.warning(f"Audio device refresh failed: {e}")
             return False
+
+    def _dev_label(dev):
+        """Readable device tag for the log: '#16 Windows WASAPI Микрофон (…)'."""
+        if dev is None:
+            return "#- (System default)"
+        try:
+            d = sd.query_devices(dev)
+            api = sd.query_hostapis(d["hostapi"])["name"].replace("Windows ", "")
+            return f"#{dev} {api} {_pretty_mic_name(d['name'])!r}"
+        except Exception:
+            return f"#{dev}"
 
     def ensure_stream():
         """Open the best mic; if every candidate fails, re-enumerate the audio
@@ -1770,7 +1785,11 @@ def main():
         # input on a PC with VB-Cable installed — picking it records silence),
         # virtual cables and Virtual Desktop's virtual mic (VDVAD Wave).
         _skip = ("переназнач", "remap", "первичный драйвер", "primary sound",
-                 "vb-audio", "cable", "virtual", "vdvad", "steam")
+                 "vb-audio", "cable", "virtual", "vdvad", "steam",
+                 # loopbacks, not microphones: recording them gives the PC's own
+                 # output (silence while nothing plays) — the "bar never turns
+                 # green" trap on a PC with no usable mic endpoint
+                 "микшер", "stereo mix", "what u hear", "loopback")
         try:
             devs = sd.query_devices()
         except Exception:
@@ -1862,6 +1881,7 @@ def main():
                 # already opened — its host-API name may not contain the ini
                 # string ("HD Audio Microphone" vs "2- High Definition Audio")
                 if MIC_DEVICE.strip().lower() in cur_name or mic_state.get("from_pref"):
+                    log.info(f"Mic: reusing the open stream ({mic_state.get('name')})")
                     return True
             else:
                 # No preferred mic: KEEP a working stream instead of re-resolving
@@ -1872,11 +1892,13 @@ def main():
                 if mic_state.get("is_default"):
                     try:
                         if mic_state.get("dev") == sd.default.device[0]:
+                            log.info(f"Mic: reusing the open default stream ({mic_state.get('name')})")
                             return True
                     except Exception:
                         pass
                 best = min(inputs, key=lambda t: (_api_prio(t[0]), t[0])) if inputs else None
                 if best is not None and best[0] == mic_state.get("dev"):
+                    log.info(f"Mic: reusing the open stream ({mic_state.get('name')})")
                     return True
             # fall through and re-resolve
 
@@ -1887,6 +1909,7 @@ def main():
             # WDM-KS endpoint fails — that failure is us, not a dead mic.
             if cur_alive and ((dev is None and mic_state.get("is_default"))
                               or (dev is not None and dev == mic_state.get("dev"))):
+                log.info(f"Mic: already holding endpoint #{dev} ({mic_state.get('name')})")
                 return True
             for rate in _rates_for(dev):
                 try:
@@ -1901,7 +1924,7 @@ def main():
                     s.start()
                 except Exception as e:
                     last_err = e
-                    log.warning(f"Mic open failed ({dev} @ {rate} Hz): {e}")
+                    log.warning(f"Mic open failed ({_dev_label(dev)} @ {rate} Hz): {e}")
                     continue
                 # success: replace the old stream
                 if cur is not None:
@@ -1937,8 +1960,8 @@ def main():
                     if not pref:
                         log.warning(f"System default mic unavailable — using fallback: {disp}")
                     if pref and not any(dev == p[0] for p in pref):
-                        log.warning(f"Preferred mic '{MIC_DEVICE}' is busy/unavailable "
-                                    f"(probably held by another app) — using fallback: {disp}")
+                        log.warning(f"Preferred mic '{MIC_DEVICE}' could not be opened on "
+                                    f"any of its endpoints (errors above) — using fallback: {disp}")
                     if rate != SAMPLE_RATE:
                         log.info(f"Audio stream opened: {disp} @ {rate} Hz (native, will resample)")
                     else:
@@ -1958,7 +1981,11 @@ def main():
             log.warning(f"No mic could be opened ({last_err}); keeping the existing stream")
             return True
         mic_state["ok"] = False
-        log.error(f"No working microphone found: {last_err}")
+        log.error(f"No working microphone found ({last_err}) — every endpoint refused to open")
+        log.error("Hint: Windows Settings -> Privacy & security -> Microphone (Microphone "
+                  "access + Let desktop apps access your microphone); Sound settings -> Input "
+                  "(device enabled, volume not 0, not muted); driver up to date; no other app "
+                  "holding the mic in exclusive mode")
         set_tray(False, "No microphone found")
         return False
     def _stream_warm():
@@ -2476,6 +2503,8 @@ def main():
         _bind(CONTINUOUS_HOTKEY, _safe_hotkey("continuous", on_continuous))
         _bind(HISTORY_KEY, _safe_hotkey("history", on_history))
         _bind(FILE_HOTKEY, _safe_hotkey("file", on_file_hotkey))
+        log.info(f"Hotkeys bound: ptt={HOTKEY or '-'} continuous={CONTINUOUS_HOTKEY or '-'} "
+                 f"history={HISTORY_KEY or '-'} file={FILE_HOTKEY or '-'}")
 
     register_hotkeys()
 
